@@ -960,22 +960,157 @@ fn spans_multiple_columns(item: &TextItem, columns: &[ColumnRegion]) -> bool {
     overlap_count >= 2
 }
 
-/// Check if a text item is likely a page number
-fn is_page_number(item: &TextItem) -> bool {
+const PAGE_NUMBER_Y_TOLERANCE: f32 = 3.0;
+const PAGE_NUMBER_CONTEXT_GAP_EM: f32 = 1.5;
+
+fn page_number_value(item: &TextItem) -> Option<u32> {
     let text = item.text.trim();
 
-    // Must be 1-4 digits only
-    if text.is_empty() || text.len() > 4 {
-        return false;
-    }
-    if !text.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+    if text.is_empty() || text.len() > 4 || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
     }
 
     // Must be at top or bottom of page.
     // US Letter = 792pt, A4 = 841pt. Page numbers are typically in the
     // top ~5% or bottom ~12% of the page.
-    item.y > 720.0 || item.y < 100.0
+    if item.y <= 720.0 && item.y >= 100.0 {
+        return None;
+    }
+
+    text.parse().ok()
+}
+
+/// Identify page-edge numeric items that belong to a nearby content run.
+///
+/// Numeric candidates on their own do not establish context for one another.
+/// A connected same-baseline run is contextual only when it also contains a
+/// non-candidate item, preserving lines such as `Chapter 1 2026` while still
+/// removing isolated numeric footer clusters.
+fn page_number_context_masks(
+    items: &[TextItem],
+    candidate_values: &[Option<u32>],
+) -> (Vec<bool>, Vec<bool>) {
+    let mut contextual = vec![false; items.len()];
+    let mut explicit_folio = vec![false; items.len()];
+    let mut indices_by_page: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if !item.text.trim().is_empty() {
+            indices_by_page.entry(item.page).or_default().push(index);
+        }
+    }
+
+    for mut page_indices in indices_by_page.into_values() {
+        page_indices.sort_by(|&left, &right| {
+            items[right]
+                .y
+                .total_cmp(&items[left].y)
+                .then(items[left].x.total_cmp(&items[right].x))
+        });
+
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for index in page_indices {
+            if rows.last().is_some_and(|row| {
+                (items[row[0]].y - items[index].y).abs() < PAGE_NUMBER_Y_TOLERANCE
+            }) {
+                rows.last_mut().unwrap().push(index);
+            } else {
+                rows.push(vec![index]);
+            }
+        }
+
+        for mut row in rows {
+            row.sort_by(|&left, &right| items[left].x.total_cmp(&items[right].x));
+            let mut start = 0;
+            while start < row.len() {
+                let mut end = start + 1;
+                let first = &items[row[start]];
+                let mut group_right = first.x + effective_width(first);
+                let mut group_font_size = first.font_size;
+
+                while end < row.len() {
+                    let item = &items[row[end]];
+                    let gap = item.x - group_right;
+                    if gap > group_font_size.max(item.font_size) * PAGE_NUMBER_CONTEXT_GAP_EM {
+                        break;
+                    }
+                    group_right = group_right.max(item.x + effective_width(item));
+                    group_font_size = group_font_size.max(item.font_size);
+                    end += 1;
+                }
+
+                let has_context = row[start..end]
+                    .iter()
+                    .any(|&index| candidate_values[index].is_none());
+                let has_candidate = row[start..end]
+                    .iter()
+                    .any(|&index| candidate_values[index].is_some());
+                if has_context && has_candidate {
+                    let group = &row[start..end];
+                    let group_text = group
+                        .iter()
+                        .map(|&index| items[index].text.trim())
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let group_is_folio =
+                        crate::text_utils::is_explicit_page_number_expression(&group_text);
+                    for (position, &index) in group.iter().enumerate() {
+                        if candidate_values[index].is_some() {
+                            contextual[index] = true;
+                            let previous = position
+                                .checked_sub(1)
+                                .map(|position| items[group[position]].text.trim());
+                            let next = group
+                                .get(position + 1)
+                                .map(|&index| items[index].text.trim());
+                            let follows_page_label =
+                                previous.is_some_and(|text| text.eq_ignore_ascii_case("page"));
+                            let starts_of_expression =
+                                next.is_some_and(|text| text.eq_ignore_ascii_case("of"));
+                            let is_centered_folio = previous == Some("-") && next == Some("-");
+                            explicit_folio[index] = group_is_folio
+                                && (follows_page_label
+                                    || starts_of_expression
+                                    || is_centered_folio);
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
+    }
+
+    (contextual, explicit_folio)
+}
+
+/// Decide which digit-only page-edge items can be removed before layout.
+///
+/// PDF producers commonly emit one text-showing operation per word. A numeric
+/// item attached to neighboring content on the same baseline is therefore kept.
+/// Complete page-number expressions such as `Page 42` remain removable even
+/// though their numeric item has lexical context.
+fn page_number_removal_mask(items: &[TextItem]) -> Vec<bool> {
+    let candidate_values: Vec<Option<u32>> = items.iter().map(page_number_value).collect();
+    let (contextual, explicit_folio) = page_number_context_masks(items, &candidate_values);
+
+    candidate_values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| explicit_folio[index] || (value.is_some() && !contextual[index]))
+        .collect()
+}
+
+/// Remove numeric folios before Markdown layout partitions the document into
+/// pages, bands, or chart zones. This preserves the complete baseline context
+/// needed to recognize expressions whose items could otherwise be separated.
+pub(crate) fn filter_explicit_markdown_page_numbers(items: Vec<TextItem>) -> Vec<TextItem> {
+    let candidate_values: Vec<Option<u32>> = items.iter().map(page_number_value).collect();
+    let (_, remove) = page_number_context_masks(&items, &candidate_values);
+    items
+        .into_iter()
+        .zip(remove)
+        .filter_map(|(item, remove)| (!remove).then_some(item))
+        .collect()
 }
 
 /// Group text items into lines, with multi-column support
@@ -1234,12 +1369,16 @@ fn group_into_lines_with_thresholds_and_regions_impl(
         return Vec::new();
     }
 
-    // Markdown output omits standalone numeric headers/footers. Plain-text
-    // callers opt out because dropping extracted text violates that API.
+    // Markdown output omits standalone numeric headers/footers. Determine
+    // standalone status from rough baseline context before layout analysis so
+    // removed page numbers cannot affect column detection. Plain-text callers
+    // opt out because dropping extracted text violates that API.
     let items = if filter_page_numbers {
+        let remove = page_number_removal_mask(&items);
         items
             .into_iter()
-            .filter(|item| !is_page_number(item))
+            .zip(remove)
+            .filter_map(|(item, remove)| (!remove).then_some(item))
             .collect()
     } else {
         items
@@ -1254,6 +1393,19 @@ fn group_into_lines_with_thresholds_and_regions_impl(
 
     for page in pages {
         let page_items: Vec<TextItem> = items.iter().filter(|i| i.page == page).cloned().collect();
+        // Page-edge numeric runs are weak evidence for column geometry. Keep
+        // contextual values for line assembly, but prevent their preservation
+        // from changing the page's inferred layout.
+        let column_detection_items: Vec<TextItem> = page_items
+            .iter()
+            .filter(|item| page_number_value(item).is_none())
+            .cloned()
+            .collect();
+        let column_detection_items = if column_detection_items.is_empty() {
+            &page_items
+        } else {
+            &column_detection_items
+        };
 
         // Use pre-computed threshold from fix_letterspaced_items if available
         // (computed before embedded-space removal, with full signal).
@@ -1265,7 +1417,7 @@ fn group_into_lines_with_thresholds_and_regions_impl(
         // their own positioned-region ordering and therefore stay on that path.
         if !chart_regions.contains_key(&page) {
             let preliminary_columns =
-                detect_columns(&page_items, page, table_pages.contains(&page));
+                detect_columns(column_detection_items, page, table_pages.contains(&page));
             let detected_split =
                 (preliminary_columns.len() == 2).then_some(preliminary_columns[0].x_max);
             if let Some(band) = image_regions.get(&page).and_then(|regions| {
@@ -1307,6 +1459,9 @@ fn group_into_lines_with_thresholds_and_regions_impl(
                 let col_input: Vec<TextItem> = page_items
                     .iter()
                     .filter(|it| {
+                        if page_number_value(it).is_some() {
+                            return false;
+                        }
                         let cx = it.x + it.width / 2.0;
                         // Tight bounds: this only blinds the histogram to
                         // chart-internal text; rows adjacent to the chart
@@ -1319,7 +1474,7 @@ fn group_into_lines_with_thresholds_and_regions_impl(
                     .collect();
                 detect_columns(&col_input, page, table_pages.contains(&page))
             }
-            None => detect_columns(&page_items, page, table_pages.contains(&page)),
+            None => detect_columns(column_detection_items, page, table_pages.contains(&page)),
         };
 
         if columns.len() <= 1 {
